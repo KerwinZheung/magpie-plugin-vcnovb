@@ -1,0 +1,26 @@
+{
+  "name": "magpie-plugin-vcnovb",
+  "version": "0.1.0",
+  "description": "magpie provider plugin: VC (sub.vcnovb.cn) OpenAI 兼容网关，邮箱密码登录、自动识别 key、分组别名、每日签到",
+  "type": "module",
+  "main": "./index.mjs",
+  "files": ["index.mjs", "README.md", "LICENSE", "icon.svg"],
+  "keywords": ["magpie", "magpie-plugin", "vcnovb", "provider", "openai", "sub2api"],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/KerwinZheung/magpie-plugin-vcnovb.git"
+  },
+  "bugs": { "url": "https://github.com/KerwinZheung/magpie-plugin-vcnovb/issues" },
+  "homepage": "https://github.com/KerwinZheung/magpie-plugin-vcnovb#readme",
+  "magpie": {
+    "icon": "https://raw.githubusercontent.com/KerwinZheung/magpie-plugin-vcnovb/main/icon.svg",
+    "name": "VC (vcnovb)",
+    "summary": {
+      "en": "VC (sub.vcnovb.cn) OpenAI-compatible gateway: sign-in, auto key discovery, group aliases and daily check-in.",
+      "zh": "VC（sub.vcnovb.cn）OpenAI 兼容网关：账号登录、自动识别 key、分组别名、每日签到。"
+    },
+    "maxConcurrency": 4,
+    "options": {}
+  }
+}
