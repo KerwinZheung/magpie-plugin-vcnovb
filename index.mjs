@@ -1,25 +1,27 @@
 // magpie-plugin-vcnovb
 //
 // VC（sub.vcnovb.cn）是 Sub2API 架构的 OpenAI 兼容网关：
-//   - 面板 API：https://sub.vcnovb.cn/api/v1  （登录、key 管理、分组、用量、签到）
+//   - 面板 API：https://sub.vcnovb.cn/api/v1  （登录、key 管理、用量、签到）
 //   - 网关 API：https://sub.vcnovb.cn/v1       （OpenAI 兼容，模型列表）
 //   - 签到：    https://sub.vcnovb.cn/dashboard 上的每日签到
 //             接口 GET/POST /api/v1/user/checkin
 //
 // 这个插件做四件事：
 //   1. 邮箱 + 密码登录换面板 JWT（该站验证码全部关闭，可纯 HTTP 登录）
-//   2. 自动识别 key：扫账号下所有 key，按分组认领；能用的直接复用，一把都没有才建
-//   3. 分组别名：每个分组一把 key，模型 id 带 -g<分组id> 标记，显示名写成
-//      「模型名 · 倍率x（分组名）」，请求时 loader 按标记换对应 key 并去掉标记
+//   2. 只读已有 key：拉账号下所有 key，逐个真探 /v1/models，**绝不新建**
+//   3. key 别名：把每把 key 的「名称」当作别名，模型名显示成
+//      「Nyro-<key名称>-<实际模型>」，模型 id 带 -k<keyId> 标记，
+//      请求时 loader 按标记切换到对应 key，并从请求体里去掉标记
 //   4. 每日签到：GET/POST /api/v1/user/checkin（用面板 JWT）
 //
 // 签到调度由 magpie 负责（auth.checkin 钩子，每个北京日一次），插件只实现「怎么签」。
 
 const PROVIDER = "vcnovb";
 const DEFAULT_BASE = "https://sub.vcnovb.cn";
-const GROUP_MARK = /-g(\d+)$/;
+const PREFIX = "VC"; // 模型显示名前缀：VC-别名-实际模型
+const KEY_MARK = /-k(\d+)$/; // 模型 id 里的 key 标记
 
-// 兜底模型（动态拉取失败时用；正常登录后会被 /v1/models 真实结果覆盖）
+// 兜底模型（未登录 / 动态拉取失败时用）
 const FALLBACK_MODELS = ["gpt-4o", "gpt-4o-mini", "claude-sonnet-4-20250514", "deepseek-chat"];
 
 // ---------------------------------------------------------------- HTTP
@@ -87,7 +89,7 @@ async function currentUser(panelBase, token) {
 // 分页拉全部 key
 async function listAllKeys(panelBase, token) {
   const out = [];
-  for (let page = 1; page <= 20; page++) {
+  for (let page = 1; page <= 50; page++) {
     const r = await httpJson(`${panelBase}/keys?page=${page}&page_size=100`, { token });
     if (!r.ok) break;
     const items = asList(unwrap(r.json));
@@ -111,31 +113,6 @@ function keyUsable(rec) {
   return true;
 }
 
-// 分组（渠道）：id / name / 倍率 / 余额来源
-async function listGroups(panelBase, token) {
-  const r = await httpJson(`${panelBase}/groups/available`, { token });
-  if (!r.ok) return [];
-  return asList(unwrap(r.json))
-    .map((g) => ({
-      id: Number(g?.id),
-      name: typeof g?.name === "string" ? g.name : "",
-      rate: Number(g?.rate_multiplier ?? 1) || 1,
-      source: typeof g?.balance_source === "string" ? g.balance_source : "normal",
-    }))
-    .filter((g) => Number.isSafeInteger(g.id) && g.id > 0);
-}
-
-async function createKey(panelBase, token, name, groupId) {
-  const body = { name };
-  if (Number.isFinite(Number(groupId)) && Number(groupId) > 0) body.group_id = Number(groupId);
-  const r = await httpJson(`${panelBase}/keys`, { method: "POST", token, body });
-  if (!r.ok) return { error: errText(r) };
-  const data = unwrap(r.json) ?? {};
-  const key = keyString(data) || keyString(data?.api_key_record);
-  if (!key) return { error: "创建成功但响应里没有 key 字段" };
-  return { key, record: data };
-}
-
 async function listModels(apiBase, key) {
   const r = await httpJson(`${apiBase}/models`, { token: key });
   if (!r.ok) return { models: [], error: errText(r) };
@@ -145,122 +122,104 @@ async function listModels(apiBase, key) {
   return { models: [...new Set(ids)] };
 }
 
-// 自动识别 key：扫描全部 key，逐分组认领一把可用的。
-// 返回 { groups, groupKeys, modelGroups, primary, keyUsableCount }
-async function provisionKeys(panelBase, apiBase, token) {
-  const [groups, keys] = await Promise.all([listGroups(panelBase, token), listAllKeys(panelBase, token)]);
+// 简单并发限制
+async function mapLimit(items, limit, fn) {
+  const out = new Array(items.length);
+  let i = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (i < items.length) {
+      const idx = i++;
+      out[idx] = await fn(items[idx], idx);
+    }
+  });
+  await Promise.all(workers);
+  return out;
+}
 
-  // 真探每个 key 是否可用（避免 status=active 但分组已删除的 403）
-  const usable = [];
-  for (const rec of keys.filter(keyUsable)) {
+// 收集账号下所有已有 key（**绝不新建**），每把 key 真探它能用的模型。
+// 返回 [{ id, name, key, groupId, models }]
+async function collectKeys(panelBase, apiBase, token) {
+  const raw = await listAllKeys(panelBase, token);
+  const candidates = [];
+  let seq = 0;
+  for (const rec of raw) {
+    seq += 1;
+    if (!keyUsable(rec)) continue;
     const k = keyString(rec);
-    try {
-      const probe = await listModels(apiBase, k);
-      if (probe.models.length > 0) usable.push({ rec, key: k });
-    } catch { /* 跳过 */ }
+    if (!k) continue;
+    const id = Number.isFinite(Number(rec.id)) && Number(rec.id) > 0 ? Number(rec.id) : seq;
+    const name = String(rec.name ?? "").trim() || `key${id}`;
+    candidates.push({ id, name, key: k, groupId: rec.group_id ?? null });
   }
 
-  const groupKeys = {};
-  const modelGroups = {};
-  for (const g of groups) {
-    // 优先复用该分组下已可用、名字不限的 key
-    const hit = usable.find((u) => Number(u.rec.group_id) === g.id);
-    if (hit) { groupKeys[g.id] = hit.key; continue; }
-    // 该分组没有可用 key → 新建一把带 group_id 的
+  // 并发真探，过滤掉不可用（分组已删除 / 失效）的 key
+  const probed = await mapLimit(candidates, 4, async (c) => {
     try {
-      const made = await createKey(panelBase, token, `magpie-g${g.id}`, g.id);
-      if (!made.error) groupKeys[g.id] = made.key;
-    } catch { /* 留空，模型列举时跳过该分组 */ }
-  }
-
-  // 主 key：任何一把可用的都行，优先第一个分组的
-  const primary = (groups.length && groupKeys[groups[0].id]) ||
-    usable[0]?.key || Object.values(groupKeys)[0] || "";
-
-  // 记录每个模型属于哪个分组（用主分组 key 拉一次即可，分组间模型大体一致）
-  const probeKey = Object.values(groupKeys)[0] || primary;
-  if (probeKey) {
-    try {
-      const { models } = await listModels(apiBase, probeKey);
-      for (const id of models) if (!modelGroups[id] && groups[0]) modelGroups[id] = groups[0].id;
-    } catch { /* ignore */ }
-  }
-
-  return {
-    groups, groupKeys, modelGroups, primary,
-    keyUsableCount: usable.length,
-    totalKeys: keys.length,
-    created: groups.filter((g) => !usable.some((u) => Number(u.rec.group_id) === g.id)).length,
-  };
+      const { models } = await listModels(apiBase, c.key);
+      return models.length ? { ...c, models } : null;
+    } catch { return null; }
+  });
+  return probed.filter(Boolean);
 }
 
 // ---------------------------------------------------------------- 模型条目（别名）
 
 function isClaude(id) { return /claude|sonnet|opus|haiku|fable/i.test(id); }
 
-function modelEntry(id, { apiId, name, rate } = {}) {
-  const entry = {
-    id: apiId ?? id,
-    name: name ?? id,
+function modelEntry(realId, { apiId, name } = {}) {
+  return {
+    id: apiId ?? realId,
+    name: name ?? realId,
     limit: { context: 200000, output: 32000 },
     reasoning: true,
     tool_call: true,
     modalities: { input: ["text"] },
     variants: {},
-    api: { id: apiId ?? id, npm: isClaude(id) ? "@ai-sdk/anthropic" : "@ai-sdk/openai" },
+    api: { id: apiId ?? realId, npm: isClaude(realId) ? "@ai-sdk/anthropic" : "@ai-sdk/openai" },
     capabilities: {
       temperature: true, reasoning: true, attachment: false, toolcall: true,
       input: { text: true }, output: { text: true },
     },
   };
-  if (typeof rate === "number") entry.rate = rate;
-  return entry;
 }
 
-function rateLabel(rate) {
-  const n = Number(rate);
-  return Number.isFinite(n) ? `${n}x` : "1x";
-}
-
-// 带分组别名的模型表：id 带 -g<分组id> 标记，显示名带倍率和分组名
-function buildModelMap(groups, groupKeys, modelGroups, modelIds) {
+// 生成「Nyro-别名-实际模型」的模型表。
+// 模型 id 带 -k<keyId> 标记（唯一），显示名用 key 名称当别名。
+// 同名 key 用 #id 区分，避免显示重复。
+function buildModelMap(keys) {
   const out = {};
-  const names = new Set(groups.map((g) => rateLabel(g.rate)));
-  for (const id of modelIds) {
-    if (id.startsWith("gpt-image")) continue;
-    const gid = modelGroups[id] ?? groups[0]?.id;
-    const group = groups.find((g) => g.id === gid);
-    if (!group || !groupKeys[group.id]) continue;
-    const suffix = `-g${group.id}`;
-    const apiId = id.endsWith(suffix) ? id : `${id}${suffix}`;
-    // 别名：模型名 · 倍率x（分组名）；倍率唯一时省略分组名
-    const name = `${id} · ${rateLabel(group.rate)}` +
-      (names.size > 1 && group.name ? `（${group.name}）` : "");
-    out[apiId] = modelEntry(id, { apiId, name, rate: group.rate });
+  const nameCount = {};
+  for (const k of keys) nameCount[k.name] = (nameCount[k.name] ?? 0) + 1;
+  for (const k of keys) {
+    const alias = nameCount[k.name] > 1 ? `${k.name}#${k.id}` : k.name;
+    for (const model of k.models) {
+      if (model.startsWith("gpt-image")) continue;
+      const apiId = `${model}-k${k.id}`;
+      out[apiId] = modelEntry(model, { apiId, name: `${PREFIX}-${alias}-${model}` });
+    }
   }
   return out;
 }
 
-function stripModelMark(text, raw) {
-  try {
-    const body = JSON.parse(text);
-    if (typeof body?.model === "string") body.model = raw.replace(GROUP_MARK, "");
-    return JSON.stringify(body);
-  } catch { return text; }
-}
 function modelInBody(text) {
   try {
     const body = JSON.parse(text);
     const model = typeof body?.model === "string" ? body.model : null;
     if (!model) return null;
-    const m = GROUP_MARK.exec(model);
-    return m ? { raw: model, group: m[1] } : null;
+    const m = KEY_MARK.exec(model);
+    return m ? { raw: model, keyId: m[1] } : null;
   } catch { return null; }
+}
+function stripModelMark(text, raw) {
+  try {
+    const body = JSON.parse(text);
+    if (typeof body?.model === "string") body.model = raw.replace(KEY_MARK, "");
+    return JSON.stringify(body);
+  } catch { return text; }
 }
 
 // ---------------------------------------------------------------- 签到
 
-// /api/v1/user/checkin 的状态：{ enabled, checked_in, reward_min_cny, reward_max_cny, date, ... }
 async function checkinStatus(panelBase, token) {
   const r = await httpJson(`${panelBase}/user/checkin`, { token });
   if (!r.ok) return { error: errText(r) };
@@ -285,7 +244,7 @@ export const NyroPlugin = async (input, options) => {
       cfg.provider ??= {};
       cfg.provider[PROVIDER] ??= {
         name: "VC", npm: "@ai-sdk/openai", api: apiBase,
-        models: buildModelMap([{ id: 1, name: "", rate: 1 }], { 1: "placeholder" }, {}, FALLBACK_MODELS),
+        models: buildModelMap([{ id: 1, name: "default", models: FALLBACK_MODELS }]),
       };
     },
 
@@ -294,7 +253,7 @@ export const NyroPlugin = async (input, options) => {
       methods: [
         {
           type: "api",
-          label: "VC 账号登录（邮箱 + 密码，自动识别 key / 分组别名）",
+          label: "VC 账号登录（邮箱 + 密码，用已有 key，名称作别名）",
           prompts: [
             { type: "text", key: "email", message: "VC 登录邮箱（明文输入，方便核对）", placeholder: "you@example.com" },
             { type: "password", key: "password", message: "VC 登录密码", placeholder: "••••••••" },
@@ -313,24 +272,28 @@ export const NyroPlugin = async (input, options) => {
             try { me = await currentUser(panelBase, session.accessToken); } catch { me = null; }
             if (!me) return { type: "failed", error: "登录成功但令牌校验失败（/auth/me 未通过）" };
 
-            let prov;
-            try { prov = await provisionKeys(panelBase, apiBase, session.accessToken); }
-            catch (err) { return { type: "failed", error: `识别 key / 分组失败：${String(err?.message ?? err)}` }; }
-            if (!prov.primary) return { type: "failed", error: "没有可用 key，也无法新建，请检查账号分组" };
+            let keys;
+            try { keys = await collectKeys(panelBase, apiBase, session.accessToken); }
+            catch (err) { return { type: "failed", error: `读取已有 key 失败：${String(err?.message ?? err)}` }; }
+            if (!keys.length) {
+              return {
+                type: "failed",
+                error: "账号下没有可用 key。本插件不会自动创建，请先在 VC 面板创建一个 key 再登录",
+              };
+            }
 
             return {
               type: "success",
-              key: prov.primary,
+              key: keys[0].key,
               accountId: email,
               metadata: {
                 email,
                 accessToken: session.accessToken,
                 refreshToken: session.refreshToken,
                 userId: me?.id ?? null,
-                groupKeys: prov.groupKeys,
-                modelGroups: prov.modelGroups,
-                groups: Object.fromEntries(prov.groups.map((g) => [String(g.id), { name: g.name, rate: g.rate, source: g.source }])),
-                primary: prov.primary,
+                // 只存 key 的标识信息，模型列表在 models 钩子里现拉
+                keys: keys.map((k) => ({ id: k.id, name: k.name, key: k.key, groupId: k.groupId })),
+                primary: keys[0].key,
               },
             };
           },
@@ -400,40 +363,37 @@ export const NyroPlugin = async (input, options) => {
     provider: {
       id: PROVIDER,
       async models(provider, { auth } = {}) {
-        const key = String(auth?.key ?? auth?.apiKey ?? auth?.metadata?.primary ?? "").trim();
+        // 已登录：用每把已有 key 现拉模型，生成带别名的模型表
+        const stored = Array.isArray(auth?.metadata?.keys) ? auth.metadata.keys : null;
+        if (stored && stored.length) {
+          const detailed = await mapLimit(stored, 4, async (k) => {
+            try {
+              const { models } = await listModels(apiBase, k.key);
+              return models.length ? { ...k, models } : null;
+            } catch { return null; }
+          });
+          const alive = detailed.filter(Boolean);
+          if (alive.length) return buildModelMap(alive);
+        }
+        // 仅 API key 方式：用当前 key 探测
+        const key = String(auth?.key ?? auth?.apiKey ?? "").trim();
         if (!key) return provider.models;
         try {
-          const groups = auth?.metadata?.groups
-            ? Object.entries(auth.metadata.groups).map(([id, g]) => ({ id: Number(id), ...g }))
-            : [];
-          const groupKeys = auth?.metadata?.groupKeys ?? {};
-          const modelGroups = auth?.metadata?.modelGroups ?? {};
-          if (!groups.length) {
-            const { models } = await listModels(apiBase, key);
-            return models.length ? buildModelMap([{ id: 1, name: "", rate: 1 }], { 1: key }, {}, models) : provider.models;
-          }
-          // 用每个分组的 key 拉模型，合并成带别名的模型表
-          const ids = [];
-          for (const g of groups) {
-            const gkey = groupKeys[String(g.id)] ?? groupKeys[g.id];
-            if (!gkey) continue;
-            const { models } = await listModels(apiBase, gkey);
-            for (const m of models) if (!ids.includes(m)) ids.push(m);
-          }
-          if (!ids.length) return provider.models;
-          return buildModelMap(groups, groupKeys, modelGroups, ids);
+          const { models } = await listModels(apiBase, key);
+          return models.length ? buildModelMap([{ id: 1, name: "key", models }]) : provider.models;
         } catch { return provider.models; }
       },
     },
 
-    // loader：按模型名里的 -g<分组id> 标记换对应 key，并去掉标记
+    // loader：按模型名里的 -k<keyId> 标记换到对应 key，并去掉标记
     async loader(getAuth) {
       const auth = await getAuth();
-      const key = String(auth?.key ?? auth?.apiKey ?? auth?.metadata?.primary ?? "").trim();
-      if (!key) return {};
+      const keys = Array.isArray(auth?.metadata?.keys) ? auth.metadata.keys : [];
+      const primary = String(auth?.key ?? auth?.apiKey ?? auth?.metadata?.primary ?? keys[0]?.key ?? "").trim();
+      if (!primary) return {};
       return {
         baseURL: apiBase,
-        apiKey: key,
+        apiKey: primary,
         async fetch(input, init) {
           const headers = new Headers(init?.headers ?? input?.headers);
           let body = init?.body;
@@ -441,17 +401,14 @@ export const NyroPlugin = async (input, options) => {
           if (body != null) {
             const text = typeof body === "string" ? body : new TextDecoder().decode(body);
             const marked = modelInBody(text);
-            let normalized = marked ? stripModelMark(text, marked.raw) : text;
-            // 换分组 key
-            const currentAuth = await getAuth();
-            const routing = currentAuth?.metadata ?? {};
-            const group = marked?.group;
-            const groupKey = group ? (routing.groupKeys?.[group] ?? routing.groupKeys?.[Number(group)]) : null;
-            const useKey = groupKey || key;
+            const normalized = marked ? stripModelMark(text, marked.raw) : text;
+            const useKey = marked
+              ? (keys.find((k) => String(k.id) === marked.keyId)?.key || primary)
+              : primary;
             headers.set("authorization", `Bearer ${useKey}`);
             body = typeof body === "string" ? normalized : new TextEncoder().encode(normalized);
           } else {
-            headers.set("authorization", `Bearer ${key}`);
+            headers.set("authorization", `Bearer ${primary}`);
           }
           return fetch(input, { ...init, headers, body });
         },
@@ -463,8 +420,7 @@ export const NyroPlugin = async (input, options) => {
 export default NyroPlugin;
 
 export const _internal = {
-  PROVIDER, DEFAULT_BASE, httpJson, unwrap, login, refreshSession, currentUser,
-  listAllKeys, keyUsable, keyString, listGroups, createKey, listModels,
-  provisionKeys, modelEntry, rateLabel, buildModelMap, stripModelMark, modelInBody,
-  checkinStatus, doCheckin,
+  PROVIDER, DEFAULT_BASE, PREFIX, httpJson, unwrap, login, refreshSession, currentUser,
+  listAllKeys, keyUsable, keyString, listModels, collectKeys, mapLimit,
+  modelEntry, buildModelMap, modelInBody, stripModelMark, checkinStatus, doCheckin,
 };
