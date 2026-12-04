@@ -122,6 +122,26 @@ async function listModels(apiBase, key) {
   return { models: [...new Set(ids)] };
 }
 
+// 可用分组（只在「一个 key 都没有、需要兜底新建」时用）
+async function listGroups(panelBase, token) {
+  const r = await httpJson(`${panelBase}/groups/available`, { token });
+  if (!r.ok) return [];
+  return asList(unwrap(r.json))
+    .map((g) => ({ id: Number(g?.id), name: typeof g?.name === "string" ? g.name : "", status: String(g?.status ?? "active") }))
+    .filter((g) => Number.isSafeInteger(g.id) && g.id > 0);
+}
+
+// 创建一把 key（仅在账号下一把可用 key 都没有时调用一次）
+async function createKey(panelBase, token, name, groupId) {
+  const body = { name };
+  if (Number.isFinite(Number(groupId)) && Number(groupId) > 0) body.group_id = Number(groupId);
+  const r = await httpJson(`${panelBase}/keys`, { method: "POST", token, body });
+  if (!r.ok) return { error: errText(r) };
+  const data = unwrap(r.json) ?? {};
+  const key = keyString(data) || keyString(data?.api_key_record);
+  return key ? { key, record: data } : { error: "创建成功但响应里没有 key 字段" };
+}
+
 // 简单并发限制
 async function mapLimit(items, limit, fn) {
   const out = new Array(items.length);
@@ -159,7 +179,22 @@ async function collectKeys(panelBase, apiBase, token) {
       return models.length ? { ...c, models } : null;
     } catch { return null; }
   });
-  return probed.filter(Boolean);
+  const alive = probed.filter(Boolean);
+  // 有可用的 key → 直接复用，绝不新建
+  if (alive.length) return alive;
+
+  // 一把可用 key 都没有 → 只创建一个兜底 key
+  let groupId = null;
+  try {
+    const groups = await listGroups(panelBase, token);
+    const usable = groups.find((g) => g.status === "active") ?? groups[0];
+    groupId = usable?.id ?? null;
+  } catch { groupId = null; }
+  const made = await createKey(panelBase, token, "magpie", groupId);
+  if (made.error) return [];
+  let models = [];
+  try { ({ models } = await listModels(apiBase, made.key)); } catch { models = []; }
+  return [{ id: 0, name: "magpie", key: made.key, groupId, models }];
 }
 
 // ---------------------------------------------------------------- 模型条目（别名）
