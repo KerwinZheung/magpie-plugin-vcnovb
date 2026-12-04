@@ -221,19 +221,36 @@ function modelEntry(realId, { apiId, name } = {}) {
 // 生成「Nyro-别名-实际模型」的模型表。
 // 模型 id 带 -k<keyId> 标记（唯一），显示名用 key 名称当别名。
 // 同名 key 用 #id 区分，避免显示重复。
+function aliasOf(k, counts) {
+  return counts[k.name] > 1 ? `${k.name}~${k.id}` : k.name;
+}
+
+// 模型 id 直接就是「前缀-别名-实际模型」，不带任何内部标记，UI 里干净可读。
 function buildModelMap(keys) {
   const out = {};
-  const nameCount = {};
-  for (const k of keys) nameCount[k.name] = (nameCount[k.name] ?? 0) + 1;
+  const counts = {};
+  for (const k of keys) counts[k.name] = (counts[k.name] ?? 0) + 1;
   for (const k of keys) {
-    const alias = nameCount[k.name] > 1 ? `${k.name}#${k.id}` : k.name;
+    const alias = aliasOf(k, counts);
     for (const model of k.models) {
       if (model.startsWith("gpt-image")) continue;
-      const apiId = `${model}-k${k.id}`;
-      out[apiId] = modelEntry(model, { apiId, name: `${PREFIX}-${alias}-${model}` });
+      const id = `${PREFIX}-${alias}-${model}`;
+      out[id] = modelEntry(model, { apiId: id, name: id });
     }
   }
   return out;
+}
+
+// 从「前缀-别名-实际模型」反查真实模型名与对应 key
+function resolveModel(id, keys) {
+  if (typeof id !== "string" || !id.startsWith(PREFIX + "-")) return null;
+  const counts = {};
+  for (const k of keys) counts[k.name] = (counts[k.name] ?? 0) + 1;
+  for (const k of keys) {
+    const prefix = `${PREFIX}-${aliasOf(k, counts)}-`;
+    if (id.startsWith(prefix)) return { key: k.key, model: id.slice(prefix.length) };
+  }
+  return null;
 }
 
 function modelInBody(text) {
@@ -433,15 +450,19 @@ export const NyroPlugin = async (input, options) => {
           const headers = new Headers(init?.headers ?? input?.headers);
           let body = init?.body;
           if (body == null && input instanceof Request && input.body) body = await input.clone().arrayBuffer();
+          let useKey = primary;
           if (body != null) {
             const text = typeof body === "string" ? body : new TextDecoder().decode(body);
-            const marked = modelInBody(text);
-            const normalized = marked ? stripModelMark(text, marked.raw) : text;
-            const useKey = marked
-              ? (keys.find((k) => String(k.id) === marked.keyId)?.key || primary)
-              : primary;
+            let out = text;
+            try {
+              const parsed = JSON.parse(text);
+              if (parsed && typeof parsed.model === "string") {
+                const route = resolveModel(parsed.model, keys);
+                if (route) { parsed.model = route.model; useKey = route.key; out = JSON.stringify(parsed); }
+              }
+            } catch { /* 非 JSON 请求体保持原样 */ }
             headers.set("authorization", `Bearer ${useKey}`);
-            body = typeof body === "string" ? normalized : new TextEncoder().encode(normalized);
+            body = typeof body === "string" ? out : new TextEncoder().encode(out);
           } else {
             headers.set("authorization", `Bearer ${primary}`);
           }
@@ -457,5 +478,5 @@ export default NyroPlugin;
 export const _internal = {
   PROVIDER, DEFAULT_BASE, PREFIX, httpJson, unwrap, login, refreshSession, currentUser,
   listAllKeys, keyUsable, keyString, listModels, collectKeys, mapLimit,
-  modelEntry, buildModelMap, modelInBody, stripModelMark, checkinStatus, doCheckin,
+  modelEntry, aliasOf, buildModelMap, resolveModel, modelInBody, stripModelMark, checkinStatus, doCheckin,
 };
