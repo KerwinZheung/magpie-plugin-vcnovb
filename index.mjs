@@ -8,7 +8,7 @@
 //
 // 这个插件做四件事：
 //   1. 邮箱 + 密码登录换面板 JWT（该站验证码全部关闭，可纯 HTTP 登录）
-//   2. 只读已有 key：拉账号下所有 key，逐个真探 /v1/models，**绝不新建**
+//   2. 拉账号下所有 key：有 key 就全部复用，一把都没有才新建 magpie-1
 //   3. key 别名：把每把 key 的「名称」当作别名，模型名显示成
 //      「Nyro-<key名称>-<实际模型>」，模型 id 带 -k<keyId> 标记，
 //      请求时 loader 按标记切换到对应 key，并从请求体里去掉标记
@@ -156,7 +156,7 @@ async function mapLimit(items, limit, fn) {
   return out;
 }
 
-// 收集账号下所有已有 key（**绝不新建**），每把 key 真探它能用的模型。
+// 收集账号下所有已有 key：有就全复用，零 key 才新建 magpie-1；探测只标注模型。
 // 返回 [{ id, name, key, groupId, models }]
 async function collectKeys(panelBase, apiBase, token) {
   const raw = await listAllKeys(panelBase, token);
@@ -172,33 +172,29 @@ async function collectKeys(panelBase, apiBase, token) {
     candidates.push({ id, name, key: k, groupId: rec.group_id ?? null });
   }
 
-  // 并发真探，过滤掉不可用（分组已删除 / 失效）的 key
-  const probed = await mapLimit(candidates, 4, async (c) => {
-    try {
-      const { models, status } = await listModels(apiBase, c.key);
-      // Only a key the site itself rejects (401/403) is dropped. A 200 with an
-      // empty list means the key's group lists no models, not that the key is
-      // unusable, so it is kept instead of vanishing from the account.
-      if (status === 401 || status === 403) return null;
+  // 账号下有 key → 全部复用，绝不新建。真探 /v1/models 只用来标注模型，
+  // 探测不到（分组停用 / 空模型 / 401/403）也照样保留这把 key —— 判定「有没有 key」
+  // 只按账号下的 key 列表，不按探测结果。
+  if (candidates.length) {
+    return await mapLimit(candidates, 4, async (c) => {
+      let models = [];
+      try { ({ models } = await listModels(apiBase, c.key)); } catch { models = []; }
       return { ...c, models: models || [] };
-    } catch { return { ...c, models: [] }; }
-  });
-  const alive = probed.filter(Boolean);
-  // 有可用的 key → 直接复用，绝不新建
-  if (alive.length) return alive;
+    });
+  }
 
-  // 一把可用 key 都没有 → 只创建一个兜底 key
+  // 账号下一把 key 都没有 → 才创建一个兜底 key magpie-1
   let groupId = null;
   try {
     const groups = await listGroups(panelBase, token);
     const usable = groups.find((g) => g.status === "active") ?? groups[0];
     groupId = usable?.id ?? null;
   } catch { groupId = null; }
-  const made = await createKey(panelBase, token, "magpie", groupId);
+  const made = await createKey(panelBase, token, "magpie-1", groupId);
   if (made.error) return [];
   let models = [];
   try { ({ models } = await listModels(apiBase, made.key)); } catch { models = []; }
-  return [{ id: 0, name: "magpie", key: made.key, groupId, models }];
+  return [{ id: 0, name: "magpie-1", key: made.key, groupId, models }];
 }
 
 // ---------------------------------------------------------------- 模型条目（别名）
@@ -395,7 +391,7 @@ export const NyroPlugin = async (input, options) => {
             if (!keys.length) {
               return {
                 type: "failed",
-                error: "账号下没有可用 key。本插件不会自动创建，请先在 VC 面板创建一个 key 再登录",
+                error: "账号下没有 key，且自动创建 magpie-1 失败。请在 VC 面板确认后重试",
               };
             }
 
