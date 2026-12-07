@@ -115,7 +115,7 @@ function keyUsable(rec) {
 
 async function listModels(apiBase, key) {
   const r = await httpJson(`${apiBase}/models`, { token: key });
-  if (!r.ok) return { models: [], error: errText(r) };
+  if (!r.ok) return { models: [], error: errText(r), status: r.status };
   const arr = asList(unwrap(r.json));
   const ids = arr.map((m) => (typeof m === "string" ? m : (m?.id ?? m?.name)))
     .filter((s) => typeof s === "string" && s.trim()).map((s) => s.trim());
@@ -175,9 +175,13 @@ async function collectKeys(panelBase, apiBase, token) {
   // 并发真探，过滤掉不可用（分组已删除 / 失效）的 key
   const probed = await mapLimit(candidates, 4, async (c) => {
     try {
-      const { models } = await listModels(apiBase, c.key);
-      return models.length ? { ...c, models } : null;
-    } catch { return null; }
+      const { models, status } = await listModels(apiBase, c.key);
+      // Only a key the site itself rejects (401/403) is dropped. A 200 with an
+      // empty list means the key's group lists no models, not that the key is
+      // unusable, so it is kept instead of vanishing from the account.
+      if (status === 401 || status === 403) return null;
+      return { ...c, models: models || [] };
+    } catch { return { ...c, models: [] }; }
   });
   const alive = probed.filter(Boolean);
   // 有可用的 key → 直接复用，绝不新建
@@ -289,6 +293,67 @@ async function doCheckin(panelBase, token) {
 export const NyroPlugin = async (input, options) => {
   const baseUrl = String(options?.baseUrl ?? DEFAULT_BASE).replace(/\/+$/, "");
   const panelBase = `${baseUrl}/api/v1`;
+
+  // --- sign-in renewal fix -------------------------------------------------
+  // Sub2API rotates refresh tokens on every refresh. Spending one without
+  // storing the new pair turns every later renewal into REFRESH_TOKEN_INVALID.
+  const persistRefreshed = async (auth, next) => {
+    if (!next?.access_token || !auth) return;
+    const updated = {
+      ...auth,
+      metadata: {
+        ...(auth?.metadata ?? {}),
+        accessToken: next.access_token,
+        refreshToken: next.refresh_token || auth?.metadata?.refreshToken || "",
+      },
+    };
+    let last;
+    for (let i = 0; i < 3; i++) {
+      if (i) await new Promise((r) => setTimeout(r, 100 * i));
+      try {
+        if (typeof input?.client?.auth?.set === "function") {
+          await input.client.auth.set({ path: { id: PROVIDER }, body: updated });
+          return;
+        }
+        if (typeof input?.setAuth === "function") {
+          await input.setAuth(updated);
+          return;
+        }
+        if (typeof input?.auth?.set === "function") {
+          await input.auth.set({ path: { id: PROVIDER }, body: updated });
+          return;
+        }
+      } catch (e) { last = e; }
+    }
+    try {
+      await input?.client?.app?.log?.({
+        body: { service: PROVIDER, level: "error",
+          message: `saving renewed panel token: ${last?.message ?? last}` },
+      });
+    } catch {}
+  };
+
+  const isPanelTokenExpired = (token) => {
+    try {
+      const p = String(token).split(".")[1];
+      if (!p) return true;
+      const payload = JSON.parse(Buffer.from(p, "base64url").toString());
+      return payload.exp ? Date.now() >= payload.exp * 1000 - 60_000 : true;
+    } catch { return true; }
+  };
+
+  const ensureFreshPanelAuth = async (auth) => {
+    const md = auth?.metadata ?? {};
+    const access = String(md.accessToken ?? auth?.access ?? auth?.accessToken ?? "").trim();
+    const refresh = String(md.refreshToken ?? "").trim();
+    if (!access || !refresh || !isPanelTokenExpired(access)) return auth;
+    const next = await refreshSession(panelBase, refresh);
+    if (!next?.access_token) return auth;
+    await persistRefreshed(auth, next);
+    return { ...auth, metadata: { ...md,
+      accessToken: next.access_token,
+      refreshToken: next.refresh_token || refresh } };
+  };
   const apiBase = `${baseUrl}/v1`;
 
   return {
@@ -363,10 +428,14 @@ export const NyroPlugin = async (input, options) => {
         if (!me && auth?.metadata?.refreshToken) {
           try {
             const next = await refreshSession(panelBase, auth.metadata.refreshToken);
-            if (next?.access_token) { token = next.access_token; me = await currentUser(panelBase, token); }
+            if (next?.access_token) { token = next.access_token; me = await currentUser(panelBase, token); await persistRefreshed(auth, next); }
           } catch { me = null; }
         }
-        if (!me) return { windows: [] };
+        if (!me) {
+          // the panel session is gone and could not be renewed: ask for a
+          // fresh sign-in rather than silently showing nothing.
+          return { windows: [], error: "VC 登录已过期，请重新登录", signIn: "expired" };
+        }
         const windows = [];
         const balance = Number(me.balance ?? me.quota?.remaining ?? me.wallet?.balance);
         const unit = String(me.unit ?? me.quota?.unit ?? "USD");
@@ -379,15 +448,54 @@ export const NyroPlugin = async (input, options) => {
       },
 
       // 每日签到：/checkin/api/me → /checkin/api/checkin
+      // magpie renews the panel session before the JWT expires and writes
+      // the returned sign-in back, so one-shot refresh tokens stay usable.
+      refreshLead: 5 * 60 * 1000,
+      async refresh(stored) {
+        const refreshToken = String(stored?.metadata?.refreshToken ?? stored?.refresh ?? "").trim();
+        const signInExpired = () => {
+          const e = new Error("VC 登录已过期，请重新登录");
+          e.signIn = "expired";
+          return e;
+        };
+        if (!refreshToken) throw signInExpired();
+        const r = await httpJson(`${panelBase}/auth/refresh`, {
+          method: "POST",
+          body: { refresh_token: refreshToken },
+        });
+        if (!r.ok) {
+          // 400/401/403: the refresh token itself is spent -> ask to sign in
+          // again. Anything else (network, 5xx) is transient: leave it alone.
+          if (r.status === 400 || r.status === 401 || r.status === 403) throw signInExpired();
+          return {};
+        }
+        const data = unwrap(r.json) ?? {};
+        if (!data.access_token) return {};
+        return {
+          ...stored,
+          metadata: {
+            ...(stored?.metadata ?? {}),
+            accessToken: data.access_token,
+            refreshToken: data.refresh_token || refreshToken,
+          },
+        };
+      },
+
       async checkin(getAuth) {
-        const auth = await getAuth();
+        let auth = await getAuth();
+        try { auth = (await ensureFreshPanelAuth(auth)) || auth; } catch {}
         const token = String(auth?.metadata?.accessToken ?? auth?.access ?? auth?.accessToken ?? "").trim();
         if (!token) return { outcome: "failed", message: "未登录，无法签到（先 magpie plugin login vcnovb）" };
 
         let status;
         try { status = await checkinStatus(panelBase, token); }
         catch (err) { return { outcome: "failed", message: `无法访问签到接口：${String(err?.message ?? err)}` }; }
-        if (status.error) return { outcome: "failed", message: `读取签到状态失败：${status.error}` };
+        if (status.error) {
+          if (/expired|过期|401|invalid token/i.test(String(status.error))) {
+            return { outcome: "failed", message: "VC 登录已过期，请重新登录（magpie plugin login vcnovb）" };
+          }
+          return { outcome: "failed", message: `读取签到状态失败：${status.error}` };
+        }
 
         if (status.enabled === false) {
           return { outcome: "inactive", message: "VC 当前未开启每日签到" };
