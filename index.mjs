@@ -279,7 +279,8 @@ async function checkinStatus(panelBase, token) {
 }
 
 async function doCheckin(panelBase, token) {
-  const r = await httpJson(`${panelBase}/user/checkin`, { method: "POST", token });
+  // 站点要求 POST 带 JSON body（空对象即可）；无 body 会返回 400 Invalid request
+  const r = await httpJson(`${panelBase}/user/checkin`, { method: "POST", token, body: {} });
   if (!r.ok) return { error: errText(r) };
   return unwrap(r.json) ?? {};
 }
