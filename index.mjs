@@ -515,6 +515,39 @@ export const NyroPlugin = async (input, options) => {
           message: `签到成功${Number.isFinite(amount) ? `，获得 $${amount.toFixed(2)} 额度` : ""}`,
         };
       },
+      // loader：按模型名里的 -k<keyId> 标记换到对应 key，并去掉标记
+      async loader(getAuth) {
+        const auth = await getAuth();
+        const keys = Array.isArray(auth?.metadata?.keys) ? auth.metadata.keys : [];
+        const primary = String(auth?.key ?? auth?.apiKey ?? auth?.metadata?.primary ?? keys[0]?.key ?? "").trim();
+        if (!primary) return {};
+        return {
+          baseURL: apiBase,
+          apiKey: primary,
+          async fetch(input, init) {
+            const headers = new Headers(init?.headers ?? input?.headers);
+            let body = init?.body;
+            if (body == null && input instanceof Request && input.body) body = await input.clone().arrayBuffer();
+            let useKey = primary;
+            if (body != null) {
+              const text = typeof body === "string" ? body : new TextDecoder().decode(body);
+              let out = text;
+              try {
+                const parsed = JSON.parse(text);
+                if (parsed && typeof parsed.model === "string") {
+                  const route = resolveModel(parsed.model, keys);
+                  if (route) { parsed.model = route.model; useKey = route.key; out = JSON.stringify(parsed); }
+                }
+              } catch { /* 非 JSON 请求体保持原样 */ }
+              headers.set("authorization", `Bearer ${useKey}`);
+              body = typeof body === "string" ? out : new TextEncoder().encode(out);
+            } else {
+              headers.set("authorization", `Bearer ${primary}`);
+            }
+            return fetch(input, { ...init, headers, body });
+          },
+        };
+      },
     },
 
     provider: {
@@ -542,39 +575,6 @@ export const NyroPlugin = async (input, options) => {
       },
     },
 
-    // loader：按模型名里的 -k<keyId> 标记换到对应 key，并去掉标记
-    async loader(getAuth) {
-      const auth = await getAuth();
-      const keys = Array.isArray(auth?.metadata?.keys) ? auth.metadata.keys : [];
-      const primary = String(auth?.key ?? auth?.apiKey ?? auth?.metadata?.primary ?? keys[0]?.key ?? "").trim();
-      if (!primary) return {};
-      return {
-        baseURL: apiBase,
-        apiKey: primary,
-        async fetch(input, init) {
-          const headers = new Headers(init?.headers ?? input?.headers);
-          let body = init?.body;
-          if (body == null && input instanceof Request && input.body) body = await input.clone().arrayBuffer();
-          let useKey = primary;
-          if (body != null) {
-            const text = typeof body === "string" ? body : new TextDecoder().decode(body);
-            let out = text;
-            try {
-              const parsed = JSON.parse(text);
-              if (parsed && typeof parsed.model === "string") {
-                const route = resolveModel(parsed.model, keys);
-                if (route) { parsed.model = route.model; useKey = route.key; out = JSON.stringify(parsed); }
-              }
-            } catch { /* 非 JSON 请求体保持原样 */ }
-            headers.set("authorization", `Bearer ${useKey}`);
-            body = typeof body === "string" ? out : new TextEncoder().encode(out);
-          } else {
-            headers.set("authorization", `Bearer ${primary}`);
-          }
-          return fetch(input, { ...init, headers, body });
-        },
-      };
-    },
   };
 };
 
