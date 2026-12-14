@@ -1,6 +1,6 @@
 {
   "name": "magpie-plugin-vcnovb",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "magpie provider plugin: VC (sub.vcnovb.cn) OpenAI 兼容网关，邮箱密码登录、自动识别 key、分组别名、每日签到",
   "type": "module",
   "main": "./index.mjs",

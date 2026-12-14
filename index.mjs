@@ -16,7 +16,7 @@
 //
 // 签到调度由 magpie 负责（auth.checkin 钩子，每个北京日一次），插件只实现「怎么签」。
 
-import { limitFor } from "./contexts.mjs";
+import { limitFor, withWindows } from "./contexts.mjs";
 
 const PROVIDER = "vcnovb";
 const DEFAULT_BASE = "https://sub.vcnovb.cn";
@@ -232,6 +232,7 @@ function aliasOf(k, counts) {
 
 // 模型 id 直接就是「前缀-别名-实际模型」，不带任何内部标记，UI 里干净可读。
 function buildModelMap(keys, provider = null, limits = {}) {
+  provider = withWindows(provider, PROVIDER);
   const out = {};
   const counts = {};
   for (const k of keys) counts[k.name] = (counts[k.name] ?? 0) + 1;
