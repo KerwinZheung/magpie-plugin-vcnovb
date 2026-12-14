@@ -16,6 +16,8 @@
 //
 // 签到调度由 magpie 负责（auth.checkin 钩子，每个北京日一次），插件只实现「怎么签」。
 
+import { limitFor } from "./contexts.mjs";
+
 const PROVIDER = "vcnovb";
 const DEFAULT_BASE = "https://sub.vcnovb.cn";
 const PREFIX = "VC"; // 模型显示名前缀：VC-别名-实际模型
@@ -201,11 +203,14 @@ async function collectKeys(panelBase, apiBase, token) {
 
 function isClaude(id) { return /claude|sonnet|opus|haiku|fable/i.test(id); }
 
-function modelEntry(realId, { apiId, name } = {}) {
+function modelEntry(realId, { apiId, name, context, output } = {}) {
   return {
     id: apiId ?? realId,
     name: name ?? realId,
-    limit: { context: 200000, output: 32000 },
+    limit: {
+      ...(Number.isSafeInteger(context) && context > 0 ? { context } : {}),
+      ...(Number.isSafeInteger(output) && output > 0 ? { output } : {}),
+    },
     reasoning: true,
     tool_call: true,
     modalities: { input: ["text"] },
@@ -226,7 +231,7 @@ function aliasOf(k, counts) {
 }
 
 // 模型 id 直接就是「前缀-别名-实际模型」，不带任何内部标记，UI 里干净可读。
-function buildModelMap(keys) {
+function buildModelMap(keys, provider = null, limits = {}) {
   const out = {};
   const counts = {};
   for (const k of keys) counts[k.name] = (counts[k.name] ?? 0) + 1;
@@ -235,7 +240,9 @@ function buildModelMap(keys) {
     for (const model of k.models) {
       if (model.startsWith("gpt-image")) continue;
       const id = `${PREFIX}-${alias}-${model}`;
-      out[id] = modelEntry(model, { apiId: id, name: id });
+      // magpie 里你设的（单模型或 provider/*）优先；没设时 200K 默认（contexts.mjs）
+      const { context, output } = limitFor(provider, model, id, limits);
+      out[id] = modelEntry(model, { apiId: id, name: id, context, output });
     }
   }
   return out;
@@ -290,6 +297,12 @@ async function doCheckin(panelBase, token) {
 export const NyroPlugin = async (input, options) => {
   const baseUrl = String(options?.baseUrl ?? DEFAULT_BASE).replace(/\/+$/, "");
   const panelBase = `${baseUrl}/api/v1`;
+  // 插件选项的默认上下文（magpie 的用户设置在 models 钩子里经 provider 读，优先级更高）
+  const limits = {
+    contextWindow: options?.contextWindow,
+    outputWindow: options?.outputWindow,
+    contexts: options?.contexts,
+  };
 
   // --- sign-in renewal fix -------------------------------------------------
   // Sub2API rotates refresh tokens on every refresh. Spending one without
@@ -563,14 +576,14 @@ export const NyroPlugin = async (input, options) => {
             } catch { return null; }
           });
           const alive = detailed.filter(Boolean);
-          if (alive.length) return buildModelMap(alive);
+          if (alive.length) return buildModelMap(alive, provider, limits);
         }
         // 仅 API key 方式：用当前 key 探测
         const key = String(auth?.key ?? auth?.apiKey ?? "").trim();
         if (!key) return provider.models;
         try {
           const { models } = await listModels(apiBase, key);
-          return models.length ? buildModelMap([{ id: 1, name: "key", models }]) : provider.models;
+          return models.length ? buildModelMap([{ id: 1, name: "key", models }], provider, limits) : provider.models;
         } catch { return provider.models; }
       },
     },
